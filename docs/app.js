@@ -114,7 +114,7 @@ function colIndex(ref) {
   return n - 1;
 }
 
-async function readXlsxRows(arrayBuffer) {
+async function readXlsxSheets(arrayBuffer) {
   const zip = await JSZip.loadAsync(arrayBuffer);
   const readXml = async (path) => {
     const f = zip.file(path);
@@ -130,38 +130,44 @@ async function readXlsxRows(arrayBuffer) {
     }
   }
 
-  let sheetPath = "xl/worksheets/sheet1.xml";
+  const sheetRefs = [];
   const wb = await readXml("xl/workbook.xml");
   const rels = await readXml("xl/_rels/workbook.xml.rels");
   if (wb && rels) {
-    const first = els(wb, "sheet")[0];
-    const rid = first && (first.getAttribute("r:id") || first.getAttributeNS("http://schemas.openxmlformats.org/officeDocument/2006/relationships", "id"));
-    const rel = els(rels, "Relationship").find((r) => r.getAttribute("Id") === rid);
-    if (rel) {
+    for (const sh of els(wb, "sheet")) {
+      const rid = sh.getAttribute("r:id") || sh.getAttributeNS("http://schemas.openxmlformats.org/officeDocument/2006/relationships", "id");
+      const rel = els(rels, "Relationship").find((r) => r.getAttribute("Id") === rid);
+      if (!rel) continue;
       const target = rel.getAttribute("Target");
-      sheetPath = target.startsWith("/") ? target.slice(1) : "xl/" + target;
+      sheetRefs.push({ name: sh.getAttribute("name") || "", path: target.startsWith("/") ? target.slice(1) : "xl/" + target });
     }
   }
-  const sheet = await readXml(sheetPath);
-  if (!sheet) throw new Error("Could not find a worksheet in this Excel file.");
+  if (!sheetRefs.length) sheetRefs.push({ name: "Sheet1", path: "xl/worksheets/sheet1.xml" });
 
-  const rows = [];
-  for (const rowEl of els(sheet, "row")) {
-    const row = [];
-    for (const c of els(rowEl, "c")) {
-      const ref = c.getAttribute("r");
-      const idx = ref ? colIndex(ref) : row.length;
-      const type = c.getAttribute("t");
-      const v = els(c, "v")[0];
-      let val = "";
-      if (type === "inlineStr") val = els(c, "t").map((t) => t.textContent).join("");
-      else if (v) val = type === "s" ? (shared[Number(v.textContent)] ?? "") : v.textContent;
-      while (row.length < idx) row.push("");
-      row[idx] = val;
+  const sheets = [];
+  for (const ref of sheetRefs) {
+    const doc = await readXml(ref.path);
+    if (!doc) continue;
+    const rows = [];
+    for (const rowEl of els(doc, "row")) {
+      const row = [];
+      for (const c of els(rowEl, "c")) {
+        const cref = c.getAttribute("r");
+        const idx = cref ? colIndex(cref) : row.length;
+        const type = c.getAttribute("t");
+        const v = els(c, "v")[0];
+        let val = "";
+        if (type === "inlineStr") val = els(c, "t").map((t) => t.textContent).join("");
+        else if (v) val = type === "s" ? (shared[Number(v.textContent)] ?? "") : v.textContent;
+        while (row.length < idx) row.push("");
+        row[idx] = val;
+      }
+      rows.push(row);
     }
-    rows.push(row);
+    sheets.push({ name: ref.name, rows });
   }
-  return rows;
+  if (!sheets.length) throw new Error("Could not find a worksheet in this Excel file.");
+  return sheets;
 }
 
 function parseCsv(text) {
@@ -226,6 +232,10 @@ function parseSpreadsheetDate(v) {
 }
 
 function normalizeDate(v) {
+  const utc = String(v == null ? "" : v).trim().match(/^[A-Za-z]{3} ([A-Za-z]{3}) (\d{1,2}) (\d{2}):(\d{2}):(\d{2}) (?:UTC|GMT) (\d{4})$/);
+  if (utc && MONTHS[utc[1].toLowerCase()] !== undefined) {
+    return new Date(Date.UTC(Number(utc[6]), MONTHS[utc[1].toLowerCase()], Number(utc[2]), Number(utc[3]), Number(utc[4]), Number(utc[5]))).toISOString().slice(0, 19) + "Z";
+  }
   const d = parseSpreadsheetDate(v);
   return d ? toLocalIso(d) : String(v == null ? "" : v).trim();
 }
@@ -263,6 +273,7 @@ function rowsToTickets(rows) {
     colOf[field] = headers.findIndex((h) => aliases.includes(h));
   }
   const commentCols = headers.map((h, i) => (h === "comment" || h === "comments" ? i : -1)).filter((i) => i >= 0);
+  const linkCols = headers.map((h, i) => (/^(inward|outward) issue link/.test(h) ? i : -1)).filter((i) => i >= 0);
 
   const tickets = [];
   for (const row of rows.slice(headerAt + 1)) {
@@ -273,8 +284,12 @@ function rowsToTickets(rows) {
       .map((i) => String(row[i] == null ? "" : row[i]).trim())
       .filter(Boolean)
       .map(parseCommentCell);
+    const related = new Set(
+      linkCols.map((i) => String(row[i] == null ? "" : row[i]).trim().toUpperCase()).filter(Boolean)
+    );
     tickets.push({
       key,
+      related_issue_count: related.size,
       summary: get("summary"),
       type: get("type"),
       priority: get("priority"),
@@ -292,10 +307,69 @@ function rowsToTickets(rows) {
   return tickets;
 }
 
+// Jira's newer Excel export: sheet 1 = fields (one row per ticket), sheet 2 =
+// "Work Item Activity" with Type | Author | Date | Details rows (COMMENT / HISTORY).
+function cleanJiraText(text) {
+  return String(text == null ? "" : text)
+    .replace(/\u00a0/g, " ")
+    .replace(/\[([^\]|]+)\|https?:[^\]]*\]/g, "$1")
+    .replace(/\*\+|\+\*/g, "")
+    .replace(/\*(\S[^*\n]*?)\*/g, "$1")
+    .replace(/[ \t]+\n/g, "\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+}
+
+function activityToTicketParts(rows) {
+  const headerAt = rows.slice(0, 5).findIndex((r) => {
+    const h = r.map((c) => String(c).trim().toLowerCase());
+    return h.includes("type") && h.includes("details") && h.includes("date");
+  });
+  if (headerAt < 0) return null;
+  const h = rows[headerAt].map((c) => String(c).trim().toLowerCase());
+  const col = { type: h.indexOf("type"), author: h.indexOf("author"), date: h.indexOf("date"), details: h.indexOf("details") };
+  const entries = [];
+  for (const row of rows.slice(headerAt + 1)) {
+    const type = String(row[col.type] || "").trim().toUpperCase();
+    const details = String(row[col.details] || "");
+    if (!type || !details.trim()) continue;
+    entries.push({ type, author: String(row[col.author] || "").trim(), date: normalizeDate(row[col.date]), details });
+  }
+  entries.sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : 0));
+  const comments = entries
+    .filter((e) => e.type === "COMMENT")
+    .map((e) => ({ author: e.author, date: e.date, text: cleanJiraText(e.details) }));
+  // Status/resolution changes give the timeline; skip link/attachment noise.
+  const history = entries
+    .filter((e) => e.type === "HISTORY" && /^(Changed|Updated) the (Status|Resolution)\b/i.test(e.details.trim()))
+    .map((e) => `${e.date} ${e.author}: ${e.details.trim()}`);
+  return { comments, history };
+}
+
+function workbookToTickets(sheets) {
+  let tickets = null;
+  let activity = null;
+  for (const sheet of sheets) {
+    if (!activity) activity = activityToTicketParts(sheet.rows);
+    if (!tickets) {
+      try { tickets = rowsToTickets(sheet.rows); } catch (e) { /* not the fields sheet */ }
+    }
+  }
+  if (!tickets) {
+    throw new Error('Could not find an "Issue key" column. Export from Jira with the Issue key, Summary, Status and Description columns included.');
+  }
+  // The activity sheet has no ticket key, so it can only be attributed to a single-ticket export.
+  if (activity && tickets.length === 1) {
+    tickets[0].comments = tickets[0].comments.concat(activity.comments);
+    tickets[0].history = activity.history;
+  }
+  return tickets;
+}
+
 async function parseTicketFile(file) {
   const name = file.name.toLowerCase();
   if (name.endsWith(".xml")) return parseJiraXml(await file.text());
-  if (name.endsWith(".xlsx")) return rowsToTickets(await readXlsxRows(await file.arrayBuffer()));
+  if (name.endsWith(".xlsx")) return workbookToTickets(await readXlsxSheets(await file.arrayBuffer()));
   if (name.endsWith(".csv")) return rowsToTickets(parseCsv(await file.text()));
   if (name.endsWith(".xls")) {
     const text = await file.text();
@@ -441,6 +515,8 @@ async function summarizeTicket(ticket) {
       project: ticket.project,
       description: ticket.description,
       comments: ticket.comments,
+      history: ticket.history,
+      related_issue_count: ticket.related_issue_count,
     }),
   });
   if (!resp.ok) {

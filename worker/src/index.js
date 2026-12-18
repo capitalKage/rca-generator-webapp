@@ -21,7 +21,18 @@ const DEFAULT_MODEL = "claude-sonnet-5";
 
 const SYSTEM_PROMPT = `You are helping fill out a standardized single-slide RCA (Root Cause Analysis)
 template for internal telematics/connected-car incident tickets (Jira). You will be given the raw
-fields of one ticket (key, summary, type, status, resolution, dates, description, comments).
+fields of one ticket (key, summary, type, status, resolution, dates, description, comments, and
+sometimes "history" status-change lines and "related_issue_count").
+
+READ ALL OF THE COMMENTS. The description is usually just the initial symptom; the root cause,
+workaround, permanent fix, verification and monitoring plan are normally found in the comments
+(often several updates from engineers or vendors). Read them in chronological order, treat later
+comments as more authoritative than earlier ones, and summarize what they say. Only write "Not
+documented in ticket" when neither the description nor ANY comment covers that field. Use the
+comment dates and the "history" status changes to fill the dates (e.g. the date a status moved to
+Monitoring or Closed). "related_issue_count" is the number of linked Jira tickets (often individual
+customer cases or duplicates); it may be cited as scale (e.g. "100+ linked tickets") but never
+stated as an exact customer count.
 
 Your job is to produce SHORT, template-ready text for each field below. Follow these rules
 strictly — they exist because the destination is a fixed-size PowerPoint table cell, and text
