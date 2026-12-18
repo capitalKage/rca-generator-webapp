@@ -1,6 +1,6 @@
 # RCA Generator
 
-A small internal tool that turns a Jira XML export (one ticket or a bulk pull)
+A small internal tool that turns a Jira export (Excel .xlsx, CSV or XML; one ticket or a bulk pull)
 into a filled-out RCA PowerPoint deck, using your team's Claude API key to
 draft the narrative text.
 
@@ -99,7 +99,7 @@ Then `npx wrangler deploy` again from the `worker/` folder.
 ## Using it
 
 1. Open your GitHub Pages URL, log in with the shared password.
-2. Upload one or more Jira XML exports (single ticket or bulk pull — both work).
+2. Upload one or more Jira exports as Excel (.xlsx), CSV or XML (single ticket or bulk pull — both work). For Excel/CSV the sheet needs a header row with at least `Issue key` and `Summary`; `Status`, `Issue Type`, `Priority`, `Resolution`, `Assignee`, `Reporter`, `Created`, `Updated`, `Description` and one or more `Comment` columns are used when present. Only the first worksheet is read. Legacy binary `.xls` files aren't supported — re-save as `.xlsx`.
 3. Review the ticket list. Uncheck anything you don't want a deck for, or
    paste ticket keys into the "skip" box (handy for "don't redo tickets I
    already generated last time").

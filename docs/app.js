@@ -1,5 +1,5 @@
 /* RCA Generator — frontend
- * Parses Jira "XML export" (RSS-style) files entirely client-side, sends each
+ * Parses Jira exports (XML, Excel .xlsx, or CSV) entirely client-side, sends each
  * ticket's raw fields to the Cloudflare Worker for AI drafting, then builds a
  * .pptx client-side (via PptxGenJS) that reproduces the EC-61 RCA template.
  */
@@ -104,6 +104,207 @@ function parseJiraXml(xmlString) {
   });
 }
 
+/* ------------------------ Excel / CSV parsing ------------------------ */
+
+const MONTHS = { jan: 0, feb: 1, mar: 2, apr: 3, may: 4, jun: 5, jul: 6, aug: 7, sep: 8, oct: 9, nov: 10, dec: 11 };
+
+function colIndex(ref) {
+  let n = 0;
+  for (const ch of ref.replace(/[^A-Za-z]/g, "").toUpperCase()) n = n * 26 + (ch.charCodeAt(0) - 64);
+  return n - 1;
+}
+
+async function readXlsxRows(arrayBuffer) {
+  const zip = await JSZip.loadAsync(arrayBuffer);
+  const readXml = async (path) => {
+    const f = zip.file(path);
+    return f ? new DOMParser().parseFromString(await f.async("string"), "application/xml") : null;
+  };
+  const els = (node, name) => Array.from(node.getElementsByTagNameNS("*", name));
+
+  const shared = [];
+  const ssDoc = await readXml("xl/sharedStrings.xml");
+  if (ssDoc) {
+    for (const si of els(ssDoc, "si")) {
+      shared.push(els(si, "t").filter((t) => t.parentNode.localName !== "rPh").map((t) => t.textContent).join(""));
+    }
+  }
+
+  let sheetPath = "xl/worksheets/sheet1.xml";
+  const wb = await readXml("xl/workbook.xml");
+  const rels = await readXml("xl/_rels/workbook.xml.rels");
+  if (wb && rels) {
+    const first = els(wb, "sheet")[0];
+    const rid = first && (first.getAttribute("r:id") || first.getAttributeNS("http://schemas.openxmlformats.org/officeDocument/2006/relationships", "id"));
+    const rel = els(rels, "Relationship").find((r) => r.getAttribute("Id") === rid);
+    if (rel) {
+      const target = rel.getAttribute("Target");
+      sheetPath = target.startsWith("/") ? target.slice(1) : "xl/" + target;
+    }
+  }
+  const sheet = await readXml(sheetPath);
+  if (!sheet) throw new Error("Could not find a worksheet in this Excel file.");
+
+  const rows = [];
+  for (const rowEl of els(sheet, "row")) {
+    const row = [];
+    for (const c of els(rowEl, "c")) {
+      const ref = c.getAttribute("r");
+      const idx = ref ? colIndex(ref) : row.length;
+      const type = c.getAttribute("t");
+      const v = els(c, "v")[0];
+      let val = "";
+      if (type === "inlineStr") val = els(c, "t").map((t) => t.textContent).join("");
+      else if (v) val = type === "s" ? (shared[Number(v.textContent)] ?? "") : v.textContent;
+      while (row.length < idx) row.push("");
+      row[idx] = val;
+    }
+    rows.push(row);
+  }
+  return rows;
+}
+
+function parseCsv(text) {
+  if (text.charCodeAt(0) === 0xfeff) text = text.slice(1);
+  const firstLine = text.split(/\r?\n/, 1)[0];
+  const delim = [",", ";", "\t"].map((d) => [d, firstLine.split(d).length]).sort((a, b) => b[1] - a[1])[0][0];
+  const rows = [];
+  let row = [], field = "", inQuotes = false;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (inQuotes) {
+      if (ch === '"') {
+        if (text[i + 1] === '"') { field += '"'; i++; } else inQuotes = false;
+      } else field += ch;
+    } else if (ch === '"') inQuotes = true;
+    else if (ch === delim) { row.push(field); field = ""; }
+    else if (ch === "\n" || ch === "\r") {
+      if (ch === "\r" && text[i + 1] === "\n") i++;
+      row.push(field); rows.push(row); row = []; field = "";
+    } else field += ch;
+  }
+  if (field !== "" || row.length) { row.push(field); rows.push(row); }
+  return rows;
+}
+
+// Older Jira Server "Export > Excel" produces an HTML table saved as .xls.
+function htmlTableRows(html) {
+  const doc = new DOMParser().parseFromString(html, "text/html");
+  const table = doc.querySelector("table");
+  if (!table) return [];
+  return Array.from(table.querySelectorAll("tr")).map((tr) =>
+    Array.from(tr.querySelectorAll("th,td")).map((c) => c.textContent.trim())
+  );
+}
+
+const pad2 = (n) => String(n).padStart(2, "0");
+
+function toLocalIso(d) {
+  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}T${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`;
+}
+
+// Jira writes dates like "12/Nov/24 10:30 AM"; Excel may store real dates as serial numbers.
+function parseSpreadsheetDate(v) {
+  const s = String(v == null ? "" : v).trim();
+  if (!s) return null;
+  if (/^\d+(\.\d+)?$/.test(s) && Number(s) > 20000 && Number(s) < 80000) {
+    const u = new Date(Math.round((Number(s) - 25569) * 86400000));
+    return new Date(u.getUTCFullYear(), u.getUTCMonth(), u.getUTCDate(), u.getUTCHours(), u.getUTCMinutes(), u.getUTCSeconds());
+  }
+  const m = s.match(/^(\d{1,2})\/([A-Za-z]{3})\/(\d{2,4})(?:\s+(\d{1,2}):(\d{2})(?::(\d{2}))?\s*([AaPp][Mm])?)?$/);
+  if (m && MONTHS[m[2].toLowerCase()] !== undefined) {
+    let year = Number(m[3]);
+    if (year < 100) year += 2000;
+    let hour = m[4] ? Number(m[4]) : 0;
+    const ap = m[7] && m[7].toLowerCase();
+    if (ap === "pm" && hour < 12) hour += 12;
+    if (ap === "am" && hour === 12) hour = 0;
+    return new Date(year, MONTHS[m[2].toLowerCase()], Number(m[1]), hour, m[5] ? Number(m[5]) : 0, m[6] ? Number(m[6]) : 0);
+  }
+  const d = new Date(s.replace(/^(\d{4}-\d{2}-\d{2}) /, "$1T"));
+  return isNaN(d) ? null : d;
+}
+
+function normalizeDate(v) {
+  const d = parseSpreadsheetDate(v);
+  return d ? toLocalIso(d) : String(v == null ? "" : v).trim();
+}
+
+function parseCommentCell(raw) {
+  const m = raw.match(/^(\d{1,2}\/[A-Za-z]{3}\/\d{2,4}(?:\s+\d{1,2}:\d{2}(?::\d{2})?\s*(?:[AaPp][Mm])?)?);([^;]*);([\s\S]*)$/);
+  if (!m) return { author: "", date: "", text: raw.trim() };
+  return { author: m[2], date: normalizeDate(m[1]), text: m[3].trim() };
+}
+
+const HEADER_ALIASES = {
+  key: ["issue key", "key"],
+  summary: ["summary"],
+  type: ["issue type", "type"],
+  priority: ["priority"],
+  status: ["status"],
+  resolution: ["resolution"],
+  assignee: ["assignee"],
+  reporter: ["reporter"],
+  created: ["created"],
+  updated: ["updated"],
+  project: ["project name", "project"],
+  description: ["description"],
+};
+
+function rowsToTickets(rows) {
+  const norm = (s) => String(s == null ? "" : s).trim().toLowerCase().replace(/\s+/g, " ");
+  const headerAt = rows.slice(0, 10).findIndex((r) => r.some((c) => HEADER_ALIASES.key.includes(norm(c))));
+  if (headerAt < 0) {
+    throw new Error('Could not find an "Issue key" column. Export from Jira with the Issue key, Summary, Status, Description and Comment columns included.');
+  }
+  const headers = rows[headerAt].map(norm);
+  const colOf = {};
+  for (const [field, aliases] of Object.entries(HEADER_ALIASES)) {
+    colOf[field] = headers.findIndex((h) => aliases.includes(h));
+  }
+  const commentCols = headers.map((h, i) => (h === "comment" || h === "comments" ? i : -1)).filter((i) => i >= 0);
+
+  const tickets = [];
+  for (const row of rows.slice(headerAt + 1)) {
+    const get = (field) => (colOf[field] >= 0 ? String(row[colOf[field]] == null ? "" : row[colOf[field]]).trim() : "");
+    const key = get("key").toUpperCase();
+    if (!key) continue;
+    const comments = commentCols
+      .map((i) => String(row[i] == null ? "" : row[i]).trim())
+      .filter(Boolean)
+      .map(parseCommentCell);
+    tickets.push({
+      key,
+      summary: get("summary"),
+      type: get("type"),
+      priority: get("priority"),
+      status: get("status"),
+      resolution: get("resolution"),
+      assignee: get("assignee"),
+      reporter: get("reporter"),
+      created: normalizeDate(get("created")),
+      updated: normalizeDate(get("updated")),
+      project: get("project"),
+      description: get("description"),
+      comments,
+    });
+  }
+  return tickets;
+}
+
+async function parseTicketFile(file) {
+  const name = file.name.toLowerCase();
+  if (name.endsWith(".xml")) return parseJiraXml(await file.text());
+  if (name.endsWith(".xlsx")) return rowsToTickets(await readXlsxRows(await file.arrayBuffer()));
+  if (name.endsWith(".csv")) return rowsToTickets(parseCsv(await file.text()));
+  if (name.endsWith(".xls")) {
+    const text = await file.text();
+    if (/<table/i.test(text)) return rowsToTickets(htmlTableRows(text));
+    throw new Error("Legacy .xls files aren't supported. In Excel use File > Save As > .xlsx and upload that.");
+  }
+  throw new Error("Unsupported file type.");
+}
+
 /* --------------------------- UI state --------------------------- */
 
 let allTickets = []; // { ...fields, _include: bool }
@@ -126,15 +327,14 @@ dropzone.addEventListener("drop", (e) => {
 fileInput.addEventListener("change", (e) => handleFiles(e.target.files));
 
 async function handleFiles(fileList) {
-  const files = Array.from(fileList).filter((f) => f.name.toLowerCase().endsWith(".xml"));
+  const files = Array.from(fileList).filter((f) => /\.(xml|xlsx|xls|csv)$/i.test(f.name));
   if (!files.length) return;
 
   const byKey = new Map(allTickets.map((t) => [t.key, t]));
   for (const file of files) {
-    const text = await file.text();
     let parsed;
     try {
-      parsed = parseJiraXml(text);
+      parsed = await parseTicketFile(file);
     } catch (e) {
       alert(`${file.name}: ${e.message}`);
       continue;

@@ -26,11 +26,11 @@
 
   <main class="screen active">
     <div class="card">
-      <h2>1. Upload Jira XML</h2>
-      <p class="hint">Upload one XML export — a single ticket or a bulk pull of many. You can upload more than one file at once.</p>
+      <h2>1. Upload Jira export</h2>
+      <p class="hint">Upload a Jira export as Excel (.xlsx), CSV or XML — a single ticket or a bulk pull of many. For Excel/CSV, include the Issue key, Summary, Status, Description and Comment columns. You can upload more than one file at once.</p>
       <div class="dropzone" id="dropzone">
-        Drop XML file(s) here, or click to choose
-        <input type="file" id="file-input" accept=".xml" multiple style="display:none" />
+        Drop Excel, CSV or XML file(s) here, or click to choose
+        <input type="file" id="file-input" accept=".xml,.xlsx,.xls,.csv" multiple style="display:none" />
       </div>
     </div>
 
